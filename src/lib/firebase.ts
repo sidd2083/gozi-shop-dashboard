@@ -18,11 +18,10 @@ export const auth = getAuth(app);
 export const storage = getStorage(app);
 
 export function loginIdToShopEmail(loginId: string): string {
-  const clean = loginId
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._\-@]/g, '_')
-    .replace(/_+/g, '_');
-  if (clean.includes('@')) return clean;
+  const trimmed = loginId.trim().toLowerCase();
+  if (trimmed.includes('@')) {
+    return trimmed.replace(/[^a-z0-9._\-@]/g, '_');
+  }
+  const clean = trimmed.replace(/[^a-z0-9._-]/g, '_').replace(/_+/g, '_');
   return `${clean}@shop.gozi.app`;
 }
