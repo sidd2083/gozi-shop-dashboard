@@ -301,9 +301,46 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
       return;
     }
 
+    const assignmentRef = doc(collection(db, 'riderAssignments'));
+    const ackDeadline = new Date(Date.now() + 120 * 1000).toISOString();
+    const deliveryCharge = toSafeNumber(parent.deliveryFee, 0);
+    const riderType = chosen.riderType || 'PART_TIME';
+    const pct = riderType === 'FULL_TIME' ? 0 : toSafeNumber(chosen.partTimeRiderPct, 90);
+    const estimatedEarning = riderType === 'FULL_TIME' ? 0 : Math.round((deliveryCharge * pct) / 100);
+
+    tx.set(assignmentRef, {
+      id: assignmentRef.id,
+      orderId: parentOrderId,
+      orderNumber: parent.orderNumber || parentOrderId,
+      riderId: chosen.id,
+      riderName: chosen.name,
+      riderPhone: chosen.phone,
+      riderType,
+      zone: chosen.zone || 'Hetauda Central',
+      shopNames: Array.isArray(parent.pickupStops) ? parent.pickupStops.map((p: any) => p.shopName) : [],
+      pickupStops: parent.pickupStops || [],
+      customerName: parent.customerName || 'Customer',
+      customerPhone: parent.customerPhone || '',
+      customerAddress: parent.deliveryAddress?.fullAddress || 'Hetauda',
+      dropoffLat: toSafeNumber(parent.deliveryAddress?.lat, 27.4287),
+      dropoffLng: toSafeNumber(parent.deliveryAddress?.lng, 85.0331),
+      deliveryCharge,
+      riderEstimatedEarning: estimatedEarning,
+      paymentMethod: parent.paymentMethod || 'cod',
+      codAmountToCollect: parent.paymentMethod === 'cod' ? toSafeNumber(parent.total, 0) : 0,
+      status: 'PENDING_ACK',
+      attemptNumber: 1,
+      assignedAt: now,
+      acknowledgementDeadlineAt: ackDeadline,
+      isOvertime: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+
     tx.update(doc(db, 'riders', chosen.id), {
       status: 'busy',
       currentOrderId: parentOrderId,
+      currentAssignmentId: assignmentRef.id,
       updatedAt: now,
     });
 
