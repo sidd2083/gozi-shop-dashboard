@@ -218,7 +218,140 @@ export async function acceptSubOrderTx(subOrderId: string, actorUid: string): Pr
         at: now,
       },
     });
+
+    // Automatically assign the closest available delivery rider right after acceptance
+    try {
+      await autoAssignRiderOnAccept(parentOrderId);
+    } catch (err) {
+      console.warn('Auto-rider assignment skipped/queued:', err);
+    }
   }
+}
+
+/**
+ * Automatically locks the closest available online rider to the parent order
+ * and its active sub-orders immediately after shop acceptance.
+ * If no rider is free, marks parent status as `queued_for_rider`.
+ */
+async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
+  const [ridersSnap, subsSnap] = await Promise.all([
+    getDocs(collection(db, 'riders')),
+    getDocs(query(collection(db, 'subOrders'), where('parentOrderId', '==', parentOrderId))),
+  ]);
+
+  const candidateRiderIds = ridersSnap.docs
+    .filter((d) => {
+      const r = d.data();
+      return r.isActive !== false && r.status === 'online' && !r.currentOrderId;
+    })
+    .map((d) => d.id);
+
+  const subIds = subsSnap.docs.map((d) => d.id);
+  const now = new Date().toISOString();
+
+  await runTransaction(db, async (tx) => {
+    const parentRef = doc(db, 'orders', parentOrderId);
+    const parentSnap = await tx.get(parentRef);
+    if (!parentSnap.exists()) return;
+    const parent = parentSnap.data() as any;
+
+    // Already has an assigned rider
+    if (parent.riderId) return;
+
+    const riderSnaps = await Promise.all(
+      candidateRiderIds.map((rid) => tx.get(doc(db, 'riders', rid)))
+    );
+
+    const anchorLat = toSafeNumber(
+      parent.pickupStops?.[0]?.lat ?? parent.deliveryAddress?.lat,
+      27.4287
+    );
+    const anchorLng = toSafeNumber(
+      parent.pickupStops?.[0]?.lng ?? parent.deliveryAddress?.lng,
+      85.0331
+    );
+
+    const freeRiders = riderSnaps
+      .filter((r) => r.exists())
+      .map((r) => ({ id: r.id, ...(r.data() as any) }))
+      .filter((r) => r.isActive !== false && r.status === 'online' && !r.currentOrderId)
+      .sort((a, b) => {
+        const dA = calculateDistanceKm(anchorLat, anchorLng, a.lat ?? 27.4212, a.lng ?? 85.0427);
+        const dB = calculateDistanceKm(anchorLat, anchorLng, b.lat ?? 27.4212, b.lng ?? 85.0427);
+        return dA - dB;
+      });
+
+    const chosen = freeRiders[0];
+    const nextTimeline = Array.isArray(parent.timeline) ? [...parent.timeline] : [];
+
+    if (!chosen) {
+      nextTimeline.push({
+        status: 'queued_for_rider',
+        stage: 'RIDER_QUEUED',
+        title: 'Waiting for Rider',
+        description: 'Order accepted by shop; queued for the next available rider.',
+        actor: 'System',
+        at: now,
+      });
+      tx.update(parentRef, {
+        status: 'queued_for_rider',
+        timeline: nextTimeline,
+        updatedAt: now,
+      });
+      return;
+    }
+
+    tx.update(doc(db, 'riders', chosen.id), {
+      status: 'busy',
+      currentOrderId: parentOrderId,
+      updatedAt: now,
+    });
+
+    nextTimeline.push({
+      status: 'rider_assigned',
+      stage: 'RIDER_ASSIGNED',
+      title: 'Delivery Rider Assigned',
+      description: `${chosen.name} (${chosen.phone}) assigned automatically for pickup.`,
+      actor: 'System',
+      at: now,
+    });
+
+    tx.update(parentRef, {
+      riderId: chosen.id,
+      riderName: chosen.name,
+      riderPhone: chosen.phone,
+      riderDetails: {
+        id: chosen.riderNumber || chosen.id,
+        name: chosen.name,
+        phone: chosen.phone,
+        vehicleNumber: chosen.vehicleNumber || '',
+        lat: chosen.lat ?? 27.421278,
+        lng: chosen.lng ?? 85.042722,
+      },
+      timeline: nextTimeline,
+      updatedAt: now,
+    });
+
+    for (const sid of subIds) {
+      const sRef = doc(db, 'subOrders', sid);
+      const sSnap = await tx.get(sRef);
+      if (!sSnap.exists()) continue;
+      const sData = sSnap.data() as SubOrder;
+      if (
+        sData.status === 'ACCEPTED' ||
+        sData.status === 'PREPARING' ||
+        sData.status === 'PACKED' ||
+        sData.status === 'PENDING_ACCEPTANCE'
+      ) {
+        tx.update(sRef, {
+          riderId: chosen.id,
+          riderName: chosen.name,
+          riderPhone: chosen.phone,
+          updatedAt: now,
+        });
+      }
+    }
+  });
 }
 
 /**

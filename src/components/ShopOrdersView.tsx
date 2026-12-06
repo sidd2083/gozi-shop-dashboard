@@ -9,7 +9,6 @@ import {
   MapPin,
   FileText,
   X,
-  ChefHat,
   CheckSquare,
 } from 'lucide-react';
 import { formatRs, toSafeNumber } from '../lib/numberUtils';
@@ -22,19 +21,19 @@ import { SubOrder, SubOrderStatus } from '../types';
 
 type OrderTabKey =
   | 'NEW'
-  | 'ACCEPTED'
-  | 'PREPARING'
-  | 'PACKED'
-  | 'HANDED'
+  | 'TO_PACK'
+  | 'WITH_RIDER'
   | 'COMPLETED'
   | 'REJECTED';
 
 const TABS: Array<{ key: OrderTabKey; label: string; statuses: SubOrderStatus[] }> = [
   { key: 'NEW', label: 'New Orders', statuses: ['PENDING_ACCEPTANCE'] },
-  { key: 'ACCEPTED', label: 'Accepted', statuses: ['ACCEPTED'] },
-  { key: 'PREPARING', label: 'Preparing', statuses: ['PREPARING'] },
-  { key: 'PACKED', label: 'Packed', statuses: ['PACKED'] },
-  { key: 'HANDED', label: 'Handed to Rider', statuses: ['ASSIGNED_TO_RIDER', 'PICKED_UP'] },
+  { key: 'TO_PACK', label: 'To Pack', statuses: ['ACCEPTED', 'PREPARING'] },
+  {
+    key: 'WITH_RIDER',
+    label: 'Packed / With Rider',
+    statuses: ['PACKED', 'ASSIGNED_TO_RIDER', 'PICKED_UP'],
+  },
   { key: 'COMPLETED', label: 'Completed', statuses: ['DELIVERED'] },
   { key: 'REJECTED', label: 'Rejected/Cancelled', statuses: ['REJECTED', 'CANCELLED', 'FAILED'] },
 ];
@@ -73,10 +72,8 @@ export const ShopOrdersView: React.FC<ShopOrdersViewProps> = ({
   const tabCounts = useMemo(() => {
     const counts: Record<OrderTabKey, number> = {
       NEW: 0,
-      ACCEPTED: 0,
-      PREPARING: 0,
-      PACKED: 0,
-      HANDED: 0,
+      TO_PACK: 0,
+      WITH_RIDER: 0,
       COMPLETED: 0,
       REJECTED: 0,
     };
@@ -242,7 +239,7 @@ export const ShopOrdersView: React.FC<ShopOrdersViewProps> = ({
                   </div>
                 )}
 
-                {order.status === 'ASSIGNED_TO_RIDER' && order.riderName && (
+                {(order.status === 'ASSIGNED_TO_RIDER' || (order.riderName && order.status !== 'PICKED_UP' && order.status !== 'DELIVERED')) && order.riderName && (
                   <div className="p-2.5 rounded-xl bg-cyan-50 border border-cyan-200 flex items-center justify-between text-xs font-bold text-cyan-900">
                     <span className="flex items-center gap-1.5">
                       <Bike size={14} /> Rider Assigned: {order.riderName}
@@ -334,18 +331,7 @@ export const ShopOrdersView: React.FC<ShopOrdersViewProps> = ({
                     </>
                   )}
 
-                  {order.status === 'ACCEPTED' && (
-                    <button
-                      disabled={isBusy}
-                      onClick={() => handlePrepTransition(order, 'PREPARING')}
-                      className="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
-                    >
-                      <ChefHat size={15} />
-                      Start Preparing
-                    </button>
-                  )}
-
-                  {order.status === 'PREPARING' && (
+                  {(order.status === 'ACCEPTED' || order.status === 'PREPARING') && (
                     <button
                       disabled={isBusy}
                       onClick={() => handlePrepTransition(order, 'PACKED')}
