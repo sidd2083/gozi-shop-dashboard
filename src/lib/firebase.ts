@@ -1,7 +1,7 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getFirestore } from 'firebase/firestore';
-import { getAuth } from 'firebase/auth';
-import { getStorage } from 'firebase/storage';
+import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
+import { getFirestore, Firestore } from 'firebase/firestore';
+import { getAuth, Auth } from 'firebase/auth';
+import { getStorage, FirebaseStorage } from 'firebase/storage';
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
@@ -23,10 +23,21 @@ export const missingFirebaseEnvKeys = Object.entries({
 
 export const isFirebaseConfigured = missingFirebaseEnvKeys.length === 0;
 
-const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
-export const db = getFirestore(app);
-export const auth = getAuth(app);
-export const storage = getStorage(app);
+let app: FirebaseApp | null = null;
+let dbInstance: Firestore | null = null;
+let authInstance: Auth | null = null;
+let storageInstance: FirebaseStorage | null = null;
+
+if (isFirebaseConfigured) {
+  app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
+  dbInstance = getFirestore(app);
+  authInstance = getAuth(app);
+  storageInstance = getStorage(app);
+}
+
+export const db = dbInstance as Firestore;
+export const auth = authInstance as Auth;
+export const storage = storageInstance as FirebaseStorage;
 
 export function loginIdToShopEmail(loginId: string): string {
   const trimmed = loginId.trim().toLowerCase();
