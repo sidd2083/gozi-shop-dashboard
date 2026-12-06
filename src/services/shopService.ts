@@ -2,11 +2,19 @@ import {
   collection,
   doc,
   getDocs,
+  query,
   runTransaction,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { toSafeNumber, toSafePositiveInt } from '../lib/numberUtils';
+import {
+  assertValidSubOrderTransition,
+  deriveParentOrderState,
+  evaluateShopAvailability,
+  stripUndefinedDeep,
+} from '../lib/orderStateMachine';
 import { Product, Shop, SubOrder, SubOrderItem } from '../types';
 
 function calculateDistanceKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -30,28 +38,121 @@ export async function toggleAcceptingOrders(shopId: string, nextValue: boolean):
   });
 }
 
+async function syncParentOrderFromSubOrders(
+  parentOrderId: string,
+  extra?: {
+    timelineEvent?: {
+      status: string;
+      stage?: string;
+      title: string;
+      description?: string;
+      actor?: string;
+      at: string;
+    };
+    acceptedAt?: string;
+    preparingAt?: string;
+    packedAt?: string;
+    subOrderId?: string;
+    attemptStatus?: 'ACCEPTED' | 'REJECTED' | 'INVALIDATED';
+    attemptReason?: string;
+  }
+): Promise<void> {
+  const siblingsSnap = await getDocs(
+    query(collection(db, 'subOrders'), where('parentOrderId', '==', parentOrderId))
+  );
+  const siblings = siblingsSnap.docs.map(
+    (d) => ({ id: d.id, ...(d.data() as Omit<SubOrder, 'id'>) } as SubOrder)
+  );
+  const derived = deriveParentOrderState(siblings);
+  const now = new Date().toISOString();
+
+  await runTransaction(db, async (tx) => {
+    const parentRef = doc(db, 'orders', parentOrderId);
+    const parentSnap = await tx.get(parentRef);
+    if (!parentSnap.exists()) return;
+    const parent = parentSnap.data() as any;
+
+    if (parent.status === 'delivered' || parent.status === 'cancelled') {
+      return;
+    }
+
+    const nextTimeline = Array.isArray(parent.timeline) ? [...parent.timeline] : [];
+    if (extra?.timelineEvent) {
+      nextTimeline.push(extra.timelineEvent);
+    }
+
+    const nextAttempts = Array.isArray(parent.assignmentAttempts)
+      ? parent.assignmentAttempts.map((a: any) => {
+          if (extra?.subOrderId && a.subOrderId === extra.subOrderId && extra.attemptStatus) {
+            return {
+              ...a,
+              status: extra.attemptStatus,
+              ...(extra.attemptReason ? { reason: extra.attemptReason } : {}),
+              respondedAt: now,
+            };
+          }
+          return a;
+        })
+      : [];
+
+    const patch: Record<string, any> = {
+      status: derived.status,
+      fulfillmentStage: derived.fulfillmentStage,
+      timeline: nextTimeline,
+      assignmentAttempts: nextAttempts,
+      updatedAt: now,
+    };
+
+    if (extra?.acceptedAt && !parent.acceptedAt) patch.acceptedAt = extra.acceptedAt;
+    if (extra?.preparingAt && !parent.preparingAt) patch.preparingAt = extra.preparingAt;
+    if (extra?.packedAt && derived.status === 'ready_to_deliver') patch.packedAt = extra.packedAt;
+
+    tx.update(parentRef, stripUndefinedDeep(patch));
+  });
+}
+
 /**
  * Accepts a sub-order atomically inside Firestore runTransaction:
- * - Reserves stock (reservedCount += qty)
- * - Prevents overselling (stockCount - reservedCount >= qty)
+ * - Verifies shop is still active & eligible before accepting
+ * - Checks assignment timeout if configured
+ * - Reserves stock if not already reserved at order placement
+ * - Syncs parent order status & timeline so customer and admin update immediately
  */
 export async function acceptSubOrderTx(subOrderId: string, actorUid: string): Promise<void> {
+  let parentOrderId = '';
+  let shopName = '';
+  let subOrderNumber = '';
+  const now = new Date().toISOString();
+
   await runTransaction(db, async (tx) => {
     const subRef = doc(db, 'subOrders', subOrderId);
     const subSnap = await tx.get(subRef);
     if (!subSnap.exists()) throw new Error('Order not found');
     const sub = { id: subSnap.id, ...(subSnap.data() as Omit<SubOrder, 'id'>) } as SubOrder;
 
+    assertValidSubOrderTransition(sub.status, 'ACCEPTED');
     if (sub.status !== 'PENDING_ACCEPTANCE') {
       throw new Error(`Order is already ${sub.status}`);
+    }
+
+    if (sub.acceptanceDeadlineAt && new Date(sub.acceptanceDeadlineAt).getTime() < Date.now()) {
+      throw new Error('This order assignment has expired and is awaiting reassignment.');
     }
 
     const shopRef = doc(db, 'shops', sub.shopId);
     const shopSnap = await tx.get(shopRef);
     if (!shopSnap.exists()) throw new Error('Shop profile not found');
-    const shop = shopSnap.data() as Shop;
+    const shop = { id: shopSnap.id, ...(shopSnap.data() as Omit<Shop, 'id'>) } as Shop;
 
-    const now = new Date().toISOString();
+    const avail = evaluateShopAvailability(shop);
+    if (!avail.eligible) {
+      throw new Error(`Cannot accept order while shop is unavailable: ${avail.reason}`);
+    }
+
+    parentOrderId = sub.parentOrderId;
+    shopName = sub.shopName;
+    subOrderNumber = sub.subOrderNumber;
+
     const nextStock = { ...(shop.shopStock || {}) };
 
     if (!sub.stockReserved) {
@@ -102,21 +203,45 @@ export async function acceptSubOrderTx(subOrderId: string, actorUid: string): Pr
       updatedAt: now,
     });
   });
+
+  if (parentOrderId) {
+    await syncParentOrderFromSubOrders(parentOrderId, {
+      acceptedAt: now,
+      subOrderId,
+      attemptStatus: 'ACCEPTED',
+      timelineEvent: {
+        status: 'shop_accepted',
+        stage: 'SHOP_ACCEPTED',
+        title: 'Shop Accepted Order',
+        description: `${shopName} accepted sub-order #${subOrderNumber}`,
+        actor: shopName,
+        at: now,
+      },
+    });
+  }
 }
 
 /**
- * Transitions ACCEPTED -> PREPARING or PREPARING -> PACKED.
+ * Transitions ACCEPTED -> PREPARING or ACCEPTED/PREPARING -> PACKED,
+ * and syncs parent order status + timeline atomically.
  * Shop owners are strictly blocked from marking PICKED_UP or DELIVERED.
  */
 export async function updateSubOrderPrepStatusTx(
   subOrderId: string,
   nextStatus: 'PREPARING' | 'PACKED'
 ): Promise<void> {
+  let parentOrderId = '';
+  let shopName = '';
+  let subOrderNumber = '';
+  const now = new Date().toISOString();
+
   await runTransaction(db, async (tx) => {
     const subRef = doc(db, 'subOrders', subOrderId);
     const subSnap = await tx.get(subRef);
     if (!subSnap.exists()) throw new Error('Order not found');
     const sub = subSnap.data() as SubOrder;
+
+    assertValidSubOrderTransition(sub.status, nextStatus);
 
     if (nextStatus === 'PREPARING' && sub.status !== 'ACCEPTED') {
       throw new Error('Order must be Accepted before starting preparation.');
@@ -125,18 +250,41 @@ export async function updateSubOrderPrepStatusTx(
       throw new Error('Order must be Accepted or Preparing before marking Packed.');
     }
 
-    const now = new Date().toISOString();
+    parentOrderId = sub.parentOrderId;
+    shopName = sub.shopName;
+    subOrderNumber = sub.subOrderNumber;
+
     tx.update(subRef, {
       status: nextStatus,
       ...(nextStatus === 'PREPARING' ? { preparingAt: now } : { packedAt: now }),
       updatedAt: now,
     });
   });
+
+  if (parentOrderId) {
+    await syncParentOrderFromSubOrders(parentOrderId, {
+      ...(nextStatus === 'PREPARING' ? { preparingAt: now } : { packedAt: now }),
+      timelineEvent: {
+        status: nextStatus === 'PREPARING' ? 'preparing' : 'ready_to_deliver',
+        stage: nextStatus === 'PREPARING' ? 'PREPARING' : 'PACKED',
+        title: nextStatus === 'PREPARING' ? 'Preparing Order' : 'Order Packed',
+        description:
+          nextStatus === 'PREPARING'
+            ? `${shopName} started preparing #${subOrderNumber}`
+            : `${shopName} packed #${subOrderNumber} and marked it ready for rider pickup`,
+        actor: shopName,
+        at: now,
+      },
+    });
+  }
 }
 
 /**
- * Rejects a sub-order with a required reason, releases any stock reservation,
- * and attempts automatic fallback reassignment to another nearby eligible shop.
+ * Rejects a sub-order with a required reason:
+ * - Releases any stock reservation atomically
+ * - Excludes previously rejected shops to prevent bounce-back
+ * - Searches for another eligible open shop (strict availability + operating hours + stock)
+ * - Reserves stock on fallback shop & creates replacement sub-order, or flags parent order for admin
  */
 export async function rejectSubOrderTx(
   subOrderId: string,
@@ -157,6 +305,9 @@ export async function rejectSubOrderTx(
   });
 
   let reassignedName: string | undefined;
+  let parentIdForSync = '';
+  const now = new Date().toISOString();
+  const nowDate = new Date();
 
   await runTransaction(db, async (tx) => {
     const subRef = doc(db, 'subOrders', subOrderId);
@@ -164,19 +315,27 @@ export async function rejectSubOrderTx(
     if (!subSnap.exists()) throw new Error('Order not found');
     const sub = { id: subSnap.id, ...(subSnap.data() as Omit<SubOrder, 'id'>) } as SubOrder;
 
+    assertValidSubOrderTransition(sub.status, 'REJECTED');
     if (sub.status !== 'PENDING_ACCEPTANCE' && sub.status !== 'ACCEPTED') {
       throw new Error(`Cannot reject order in status ${sub.status}`);
     }
 
+    parentIdForSync = sub.parentOrderId;
     const parentRef = doc(db, 'orders', sub.parentOrderId);
     const parentSnap = await tx.get(parentRef);
     const shopRef = doc(db, 'shops', sub.shopId);
     const shopSnap = await tx.get(shopRef);
-    const otherShopSnaps = await Promise.all(
-      allShopIds.filter((id) => id !== sub.shopId).map((id) => tx.get(doc(db, 'shops', id)))
-    );
 
-    const now = new Date().toISOString();
+    const parentData = parentSnap.exists() ? (parentSnap.data() as any) : null;
+    const priorExcluded = new Set<string>([
+      sub.shopId,
+      ...(Array.isArray(parentData?.excludedShopIds) ? parentData.excludedShopIds : []),
+      ...(sub.reassignmentHistory || []).map((r) => r.fromShopId),
+    ]);
+
+    const otherShopSnaps = await Promise.all(
+      allShopIds.filter((id) => !priorExcluded.has(id)).map((id) => tx.get(doc(db, 'shops', id)))
+    );
 
     if (sub.stockReserved && shopSnap.exists()) {
       const shop = shopSnap.data() as Shop;
@@ -223,31 +382,31 @@ export async function rejectSubOrderTx(
     const candidateShops = otherShopSnaps
       .filter((s) => s.exists())
       .map((s) => ({ id: s.id, ...(s.data() as Omit<Shop, 'id'>) } as Shop))
-      .filter(
-        (s) =>
-          s.isActive !== false &&
-          s.isOpen !== false &&
-          s.isAcceptingOrders !== false &&
+      .filter((s) => {
+        const avail = evaluateShopAvailability(s, nowDate);
+        if (!avail.eligible) return false;
+        return (
           calculateDistanceKm(
             sub.deliveryAddress.lat,
             sub.deliveryAddress.lng,
-            s.latitude,
-            s.longitude
+            Number(s.latitude),
+            Number(s.longitude)
           ) <= 8
-      )
+        );
+      })
       .sort(
         (a, b) =>
           calculateDistanceKm(
             sub.deliveryAddress.lat,
             sub.deliveryAddress.lng,
-            a.latitude,
-            a.longitude
+            Number(a.latitude),
+            Number(a.longitude)
           ) -
           calculateDistanceKm(
             sub.deliveryAddress.lat,
             sub.deliveryAddress.lng,
-            b.latitude,
-            b.longitude
+            Number(b.latitude),
+            Number(b.longitude)
           )
       );
 
@@ -266,8 +425,25 @@ export async function rejectSubOrderTx(
       })
     );
 
+    const nextTimeline = Array.isArray(parentData?.timeline) ? [...parentData.timeline] : [];
+    nextTimeline.push({
+      status: 'rejected',
+      stage: 'FINDING_SHOPS',
+      title: 'Shop Rejected Assignment',
+      description: `${sub.shopName} rejected #${sub.subOrderNumber}: ${trimmedReason}`,
+      actor: sub.shopName,
+      at: now,
+    });
+
+    const nextAttempts = Array.isArray(parentData?.assignmentAttempts)
+      ? parentData.assignmentAttempts.map((a: any) =>
+          a.subOrderId === sub.id
+            ? { ...a, status: 'REJECTED', reason: trimmedReason, respondedAt: now }
+            : a
+        )
+      : [];
+
     if (fallbackShop && parentSnap.exists()) {
-      const parentData = parentSnap.data();
       const newSubRef = doc(collection(db, 'subOrders'));
       const feePercent = toSafeNumber(fallbackShop.platformFeePercent, 10);
       const feeFlat = toSafeNumber(fallbackShop.platformFeeFlat, 0);
@@ -288,43 +464,160 @@ export async function rejectSubOrderTx(
       });
       const newSubtotal = newItems.reduce((acc, i) => acc + i.subtotal, 0);
       const newFee = Math.round((newSubtotal * feePercent) / 100 + feeFlat);
+      const newEarnings = Math.max(0, newSubtotal - newFee);
 
-      tx.set(newSubRef, {
+      // Reserve stock on fallback shop atomically
+      const fbStock = { ...(fallbackShop.shopStock || {}) };
+      for (const item of newItems) {
+        const entry = fbStock[item.productId] || {
+          inStock: true,
+          stockCount: 20,
+          reservedCount: 0,
+        };
+        const total = toSafePositiveInt(entry.stockCount, 0);
+        const reserved = toSafePositiveInt(entry.reservedCount, 0);
+        fbStock[item.productId] = {
+          ...entry,
+          reservedCount: reserved + item.qty,
+          updatedAt: now,
+        };
+        const logRef = doc(collection(db, 'stockLogs'));
+        tx.set(logRef, {
+          id: logRef.id,
+          shopId: fallbackShop.id,
+          productId: item.productId,
+          productName: item.name,
+          delta: -item.qty,
+          previousStock: Math.max(0, total - reserved),
+          newStock: Math.max(0, total - (reserved + item.qty)),
+          reason: 'ORDER_ACCEPTED_RESERVE',
+          actorUid,
+          referenceId: newSubRef.id,
+          createdAt: now,
+        });
+      }
+      tx.update(doc(db, 'shops', fallbackShop.id), { shopStock: fbStock, updatedAt: now });
+
+      const retryNum = (sub.reassignmentHistory?.length || 0) + 1;
+      const replacementSub = stripUndefinedDeep({
         ...sub,
         id: newSubRef.id,
-        subOrderNumber: `${sub.parentOrderNumber}-R`,
+        subOrderNumber: `${sub.parentOrderNumber}-R${retryNum}`,
         shopId: fallbackShop.id,
         shopName: fallbackShop.name,
-        shopPhone: fallbackShop.phone,
-        shopAddress: fallbackShop.address,
+        shopPhone: fallbackShop.phone || '',
+        shopAddress: fallbackShop.address || '',
         shopLat: toSafeNumber(fallbackShop.latitude, 27.4287),
         shopLng: toSafeNumber(fallbackShop.longitude, 85.0331),
         items: newItems,
         subtotal: newSubtotal,
         platformFee: newFee,
-        shopEarnings: Math.max(0, newSubtotal - newFee),
+        shopEarnings: newEarnings,
         status: 'PENDING_ACCEPTANCE',
-        rejectReason: undefined,
-        stockReserved: false,
+        rejectReason: null,
+        stockReserved: true,
         stockCommitted: false,
+        acceptanceDeadlineAt: new Date(Date.now() + 120 * 1000).toISOString(),
+        reassignmentHistory: [
+          ...(sub.reassignmentHistory || []),
+          {
+            fromShopId: sub.shopId,
+            fromShopName: sub.shopName,
+            toShopId: fallbackShop.id,
+            toShopName: fallbackShop.name,
+            reason: trimmedReason,
+            at: now,
+          },
+        ],
         createdAt: now,
         updatedAt: now,
       });
+      delete (replacementSub as any).rejectReason;
+      delete (replacementSub as any).cancelledAt;
 
-      tx.update(parentRef, {
-        shopIds: Array.from(new Set([...(parentData.shopIds || []), fallbackShop.id])),
-        subOrderIds: Array.from(new Set([...(parentData.subOrderIds || []), newSubRef.id])),
-        updatedAt: now,
+      tx.set(newSubRef, replacementSub);
+
+      nextAttempts.push({
+        shopId: fallbackShop.id,
+        shopName: fallbackShop.name,
+        subOrderId: newSubRef.id,
+        status: 'PENDING',
+        attemptedAt: now,
       });
+      nextTimeline.push({
+        status: 'pending',
+        stage: 'WAITING_FOR_SHOP_ACCEPTANCE',
+        title: 'Reassigned to Fallback Shop',
+        description: `Routed to ${fallbackShop.name} (#${replacementSub.subOrderNumber})`,
+        actor: 'system',
+        at: now,
+      });
+
+      const updatedStops = Array.isArray(parentData.pickupStops)
+        ? parentData.pickupStops.map((st: any) =>
+            st.shopId === sub.shopId
+              ? {
+                  ...st,
+                  shopId: fallbackShop.id,
+                  shopName: fallbackShop.name,
+                  address: fallbackShop.address || '',
+                  lat: toSafeNumber(fallbackShop.latitude, 27.4287),
+                  lng: toSafeNumber(fallbackShop.longitude, 85.0331),
+                  phone: fallbackShop.phone || '',
+                  subtotal: newSubtotal,
+                  platformFee: newFee,
+                  shopPayout: newEarnings,
+                }
+              : st
+          )
+        : [];
+
+      tx.update(
+        parentRef,
+        stripUndefinedDeep({
+          shopIds: Array.from(
+            new Set([
+              ...(parentData.shopIds || []).filter((id: string) => id !== sub.shopId),
+              fallbackShop.id,
+            ])
+          ),
+          excludedShopIds: Array.from(priorExcluded),
+          subOrderIds: Array.from(new Set([...(parentData.subOrderIds || []), newSubRef.id])),
+          pickupStops: updatedStops,
+          assignmentAttempts: nextAttempts,
+          timeline: nextTimeline,
+          updatedAt: now,
+        })
+      );
       reassignedName = fallbackShop.name;
     } else if (parentSnap.exists()) {
-      tx.update(parentRef, {
+      nextTimeline.push({
         status: 'needs_admin_intervention',
-        failureReason: `Shop "${sub.shopName}" rejected (${trimmedReason}) and no fallback shop had stock.`,
-        updatedAt: now,
+        stage: 'FAILED',
+        title: 'No Fallback Shop Available',
+        description: `Shop "${sub.shopName}" rejected (${trimmedReason}) and no eligible nearby fallback shop had stock.`,
+        actor: 'system',
+        at: now,
       });
+
+      tx.update(
+        parentRef,
+        stripUndefinedDeep({
+          status: 'needs_admin_intervention',
+          fulfillmentStage: 'FAILED',
+          excludedShopIds: Array.from(priorExcluded),
+          assignmentAttempts: nextAttempts,
+          timeline: nextTimeline,
+          failureReason: `Shop "${sub.shopName}" rejected (${trimmedReason}) and no fallback shop had stock.`,
+          updatedAt: now,
+        })
+      );
     }
   });
+
+  if (parentIdForSync && reassignedName) {
+    await syncParentOrderFromSubOrders(parentIdForSync);
+  }
 
   return { reassignedToShopName: reassignedName };
 }

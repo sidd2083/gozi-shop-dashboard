@@ -15,12 +15,13 @@ import {
   Store,
 } from 'lucide-react';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
-import { db } from './lib/firebase';
+import { db, isFirebaseConfigured, missingFirebaseEnvKeys } from './lib/firebase';
 import {
   playTenSecondBuzzer,
   stopTenSecondBuzzer,
   unlockBuzzerAudio,
 } from './lib/buzzer';
+import { evaluateShopAvailability } from './lib/orderStateMachine';
 import { formatRs } from './lib/numberUtils';
 import { ShopAuthProvider, useShopAuth } from './context/ShopAuthContext';
 import { toggleAcceptingOrders } from './services/shopService';
@@ -57,6 +58,13 @@ const ShopDashboardShell: React.FC = () => {
   });
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [incomingQueue, setIncomingQueue] = useState<SubOrder[]>([]);
+  const [listenerError, setListenerError] = useState<string | null>(null);
+
+  // Keep soundEnabled in a ref so toggling sound never tears down Firestore listeners
+  const soundEnabledRef = useRef(soundEnabled);
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
 
   // Track seen order IDs to prevent duplicate buzzer on repeated Firestore updates
   const seenOrderIdsRef = useRef<Set<string>>(new Set());
@@ -66,63 +74,94 @@ const ShopDashboardShell: React.FC = () => {
     if (!shop?.id) return;
     initialSnapshotRef.current = true;
     seenOrderIdsRef.current.clear();
+    setListenerError(null);
 
     const qOrders = query(
       collection(db, 'subOrders'),
       where('shopId', '==', shop.id)
     );
-    const unsubOrders = onSnapshot(qOrders, async (snap) => {
-      const list = snap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<SubOrder, 'id'>),
-      })) as SubOrder[];
-      setSubOrders(list);
+    const unsubOrders = onSnapshot(
+      qOrders,
+      async (snap) => {
+        setListenerError(null);
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<SubOrder, 'id'>),
+        })) as SubOrder[];
+        setSubOrders(list);
 
-      const newlyArrived: SubOrder[] = [];
-      for (const ord of list) {
-        if (
-          !initialSnapshotRef.current &&
-          ord.status === 'PENDING_ACCEPTANCE' &&
-          !seenOrderIdsRef.current.has(ord.id)
-        ) {
-          newlyArrived.push(ord);
+        const newlyArrived: SubOrder[] = [];
+        for (const ord of list) {
+          if (
+            !initialSnapshotRef.current &&
+            ord.status === 'PENDING_ACCEPTANCE' &&
+            !seenOrderIdsRef.current.has(ord.id)
+          ) {
+            newlyArrived.push(ord);
+          }
+          seenOrderIdsRef.current.add(ord.id);
         }
-        seenOrderIdsRef.current.add(ord.id);
-      }
 
-      if (newlyArrived.length > 0) {
-        setIncomingQueue((prev) => {
-          const existingIds = new Set(prev.map((p) => p.id));
-          return [...newlyArrived.filter((n) => !existingIds.has(n.id)), ...prev];
-        });
-        if (soundEnabled) {
-          const played = await playTenSecondBuzzer();
-          if (!played) setAutoplayBlocked(true);
+        if (newlyArrived.length > 0) {
+          setIncomingQueue((prev) => {
+            const existingIds = new Set(prev.map((p) => p.id));
+            return [...newlyArrived.filter((n) => !existingIds.has(n.id)), ...prev];
+          });
+          if (soundEnabledRef.current) {
+            const played = await playTenSecondBuzzer();
+            if (!played) setAutoplayBlocked(true);
+          }
+        } else if (initialSnapshotRef.current) {
+          // On initial mount, surface any pending orders in the incoming banner without false-buzzing
+          const waiting = list.filter((o) => o.status === 'PENDING_ACCEPTANCE');
+          if (waiting.length > 0) {
+            setIncomingQueue(waiting);
+          }
         }
+
+        initialSnapshotRef.current = false;
+      },
+      (err) => {
+        console.error('[ShopDashboard] subOrders listener error:', err);
+        setListenerError(
+          err?.code === 'permission-denied'
+            ? 'Permission denied reading shop orders. Check Firestore rules and shopAccounts mapping.'
+            : err?.message || 'Lost connection to live orders stream. Retrying...'
+        );
       }
+    );
 
-      initialSnapshotRef.current = false;
-    });
-
-    const unsubProducts = onSnapshot(collection(db, 'products'), (snap) => {
-      const list = snap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<Product, 'id'>),
-      })) as Product[];
-      setProducts(list);
-    });
+    const unsubProducts = onSnapshot(
+      collection(db, 'products'),
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<Product, 'id'>),
+        })) as Product[];
+        setProducts(list);
+      },
+      (err) => {
+        console.warn('[ShopDashboard] products listener error:', err);
+      }
+    );
 
     const qLedger = query(
       collection(db, 'shopLedger'),
       where('shopId', '==', shop.id)
     );
-    const unsubLedger = onSnapshot(qLedger, (snap) => {
-      const list = snap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<ShopLedgerEntry, 'id'>),
-      })) as ShopLedgerEntry[];
-      setLedgerEntries(list);
-    });
+    const unsubLedger = onSnapshot(
+      qLedger,
+      (snap) => {
+        const list = snap.docs.map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<ShopLedgerEntry, 'id'>),
+        })) as ShopLedgerEntry[];
+        setLedgerEntries(list);
+      },
+      (err) => {
+        console.warn('[ShopDashboard] shopLedger listener error:', err);
+      }
+    );
 
     return () => {
       unsubOrders();
@@ -130,7 +169,7 @@ const ShopDashboardShell: React.FC = () => {
       unsubLedger();
       stopTenSecondBuzzer();
     };
-  }, [shop?.id, soundEnabled]);
+  }, [shop?.id]);
 
   const handleToggleSound = async () => {
     const next = !soundEnabled;
@@ -167,6 +206,20 @@ const ShopDashboardShell: React.FC = () => {
     }
   };
 
+  if (!isFirebaseConfigured) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 p-4">
+        <div className="max-w-md w-full bg-white rounded-2xl border border-red-200 p-6 space-y-2 text-center">
+          <p className="text-sm font-black text-red-700">Firebase Configuration Missing</p>
+          <p className="text-xs text-slate-600">
+            Configure <code className="font-mono">.env.local</code> with:{' '}
+            {missingFirebaseEnvKeys.join(', ')}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50">
@@ -186,7 +239,8 @@ const ShopDashboardShell: React.FC = () => {
 
   const newOrdersCount = subOrders.filter((o) => o.status === 'PENDING_ACCEPTANCE').length;
   const isAccepting = shop.isAcceptingOrders !== false;
-  const isOnline = shop.isOpen && shop.isActive && isAccepting;
+  const availability = evaluateShopAvailability(shop);
+  const isOnline = availability.eligible;
 
   const navItems: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
     { id: 'orders', label: 'Orders', icon: <ShoppingBag size={18} /> },
@@ -293,7 +347,9 @@ const ShopDashboardShell: React.FC = () => {
                   }`}
                 />
                 <span className={isOnline ? 'text-emerald-700' : 'text-red-600'}>
-                  {isOnline ? 'Online — Live on Gozi' : 'Offline — Excluded from New Orders'}
+                  {isOnline
+                    ? 'Online — Live on Gozi'
+                    : `Offline — ${availability.reason || 'Excluded from New Orders'}`}
                 </span>
               </div>
             </div>
@@ -336,6 +392,12 @@ const ShopDashboardShell: React.FC = () => {
             </button>
           </div>
         </header>
+
+        {listenerError && (
+          <div className="mx-4 sm:mx-6 mt-4 p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs font-bold text-red-800">
+            {listenerError}
+          </div>
+        )}
 
         {/* Incoming Order Banner */}
         {incomingQueue.length > 0 && (

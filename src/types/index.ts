@@ -52,9 +52,18 @@ export interface SubOrder {
   failureReason?: string;
   stockReserved?: boolean;
   stockCommitted?: boolean;
+  acceptanceDeadlineAt?: string;
   riderId?: string | null;
   riderName?: string | null;
   riderPhone?: string | null;
+  reassignmentHistory?: Array<{
+    fromShopId: string;
+    fromShopName: string;
+    toShopId?: string;
+    toShopName?: string;
+    reason: string;
+    at: string;
+  }>;
   acceptedAt?: string;
   preparingAt?: string;
   packedAt?: string;
@@ -82,8 +91,12 @@ export interface Shop {
   phone: string;
   openTime: string;
   closeTime: string;
+  operatingHoursEnabled?: boolean;
   isOpen: boolean;
   isAcceptingOrders?: boolean;
+  isTemporarilyClosed?: boolean;
+  temporaryClosedReason?: string;
+  temporaryClosedUntil?: string | null;
   isActive: boolean;
   latitude: number;
   longitude: number;
