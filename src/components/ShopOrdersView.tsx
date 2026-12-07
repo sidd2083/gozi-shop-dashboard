@@ -137,6 +137,8 @@ export const ShopOrdersView: React.FC<ShopOrdersViewProps> = ({
       setSelectedOrder(null);
       if (res.reassignedToShopName) {
         setActionMsg(`Order rejected and reassigned to ${res.reassignedToShopName}.`);
+      } else {
+        setActionMsg('Order rejected and flagged for admin reassignment.');
       }
     } catch (err: any) {
       alert(err?.message || 'Failed to reject order');
