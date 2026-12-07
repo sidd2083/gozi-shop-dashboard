@@ -303,10 +303,21 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
 
     const assignmentRef = doc(collection(db, 'riderAssignments'));
     const ackDeadline = new Date(Date.now() + 120 * 1000).toISOString();
-    const deliveryCharge = toSafeNumber(parent.deliveryFee, 0);
+    const dropLat = toSafeNumber(parent.deliveryAddress?.lat, 27.4287);
+    const dropLng = toSafeNumber(parent.deliveryAddress?.lng, 85.0331);
+    const pickupLat = toSafeNumber(parent.pickupStops?.[0]?.lat, dropLat);
+    const pickupLng = toSafeNumber(parent.pickupStops?.[0]?.lng, dropLng);
+    const distanceKm = Math.max(0.5, Number(calculateDistanceKm(pickupLat, pickupLng, dropLat, dropLng).toFixed(2)));
     const riderType = chosen.riderType || 'PART_TIME';
-    const pct = riderType === 'FULL_TIME' ? 0 : toSafeNumber(chosen.partTimeRiderPct, 90);
-    const estimatedEarning = riderType === 'FULL_TIME' ? 0 : Math.round((deliveryCharge * pct) / 100);
+    const hourNow = new Date().getHours();
+    const isNightShift = hourNow >= 21;
+    const baseRs = 15;
+    const distanceRs = distanceKm <= 1 ? 0 : Math.min(16, Math.round((distanceKm - 1) * 4));
+    const supplyBonus = freeRiders.length <= 1 ? 6 : freeRiders.length <= 3 ? 3 : 0;
+    const rawPay = baseRs + distanceRs + supplyBonus + 4;
+    const minFloor = isNightShift ? 30 : 20;
+    const maxCap = isNightShift ? 60 : riderType === 'FULL_TIME' ? 35 : 50;
+    const estimatedEarning = Math.max(minFloor, Math.min(maxCap, rawPay));
 
     tx.set(assignmentRef, {
       id: assignmentRef.id,
@@ -322,17 +333,18 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
       customerName: parent.customerName || 'Customer',
       customerPhone: parent.customerPhone || '',
       customerAddress: parent.deliveryAddress?.fullAddress || 'Hetauda',
-      dropoffLat: toSafeNumber(parent.deliveryAddress?.lat, 27.4287),
-      dropoffLng: toSafeNumber(parent.deliveryAddress?.lng, 85.0331),
-      deliveryCharge,
+      dropoffLat: dropLat,
+      dropoffLng: dropLng,
+      distanceKm,
       riderEstimatedEarning: estimatedEarning,
       paymentMethod: parent.paymentMethod || 'cod',
-      codAmountToCollect: parent.paymentMethod === 'cod' ? toSafeNumber(parent.total, 0) : 0,
+      codAmountToCollect: String(parent.paymentMethod || '').toLowerCase() === 'cod' ? toSafeNumber(parent.total, 0) : 0,
       status: 'PENDING_ACK',
       attemptNumber: 1,
       assignedAt: now,
       acknowledgementDeadlineAt: ackDeadline,
       isOvertime: false,
+      isNightShift,
       createdAt: now,
       updatedAt: now,
     });
