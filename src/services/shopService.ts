@@ -286,12 +286,15 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
 
   await runTransaction(db, async (tx) => {
     const parentRef = doc(db, 'orders', parentOrderId);
-    const parentSnap = await tx.get(parentRef);
+    const [parentSnap, riderConfigSnap] = await Promise.all([
+      tx.get(parentRef),
+      tx.get(doc(db, 'settings', 'riderConfig')),
+    ]);
     if (!parentSnap.exists()) return;
     const parent = parentSnap.data() as any;
 
-    // Already has an assigned rider
-    if (parent.riderId) return;
+    // Never assign rider before Admin approval or if already assigned
+    if (parent.status === 'pending_admin_approval' || parent.riderId) return;
 
     const subIds: string[] = Array.isArray(parent.subOrderIds)
       ? Array.from(new Set(parent.subOrderIds.filter((id: any) => typeof id === 'string' && id)))
@@ -302,12 +305,22 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
       Promise.all(subIds.map((sid) => tx.get(doc(db, 'subOrders', sid)))),
     ]);
 
+    const activeSubs = subSnaps
+      .filter((s) => s.exists())
+      .map((s) => ({ id: s.id, ...(s.data() as Omit<SubOrder, 'id'>) } as SubOrder))
+      .filter((s) => s.status !== 'REJECTED' && s.status !== 'CANCELLED' && s.status !== 'FAILED');
+
+    // Only assign rider once ALL active shop sub-orders are accepted
+    if (activeSubs.length === 0 || activeSubs.some((s) => s.status === 'PENDING_ACCEPTANCE')) {
+      return;
+    }
+
     const anchorLat = toSafeNumber(
-      parent.pickupStops?.[0]?.lat ?? parent.deliveryAddress?.lat,
+      activeSubs[0]?.shopLat ?? parent.pickupStops?.[0]?.lat ?? parent.deliveryAddress?.lat,
       27.4287
     );
     const anchorLng = toSafeNumber(
-      parent.pickupStops?.[0]?.lng ?? parent.deliveryAddress?.lng,
+      activeSubs[0]?.shopLng ?? parent.pickupStops?.[0]?.lng ?? parent.deliveryAddress?.lng,
       85.0331
     );
 
@@ -326,38 +339,55 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
 
     if (!chosen) {
       nextTimeline.push({
-        status: 'queued_for_rider',
-        stage: 'RIDER_QUEUED',
+        status: 'waiting_for_rider',
+        stage: 'WAITING_FOR_RIDER',
         title: 'Waiting for Rider',
         description: 'Order accepted by shop; queued for the next available rider.',
         actor: 'System',
         at: now,
       });
       tx.update(parentRef, {
-        status: 'queued_for_rider',
+        status: 'waiting_for_rider',
+        fulfillmentStage: 'WAITING_FOR_RIDER',
         timeline: nextTimeline,
         updatedAt: now,
       });
       return;
     }
 
+    const rCfg = riderConfigSnap.exists() ? (riderConfigSnap.data() as any) : {};
+    const ackTimeoutSec = toSafePositiveInt(rCfg.assignmentAckTimeoutSeconds, 120);
     const assignmentRef = doc(collection(db, 'riderAssignments'));
-    const ackDeadline = new Date(Date.now() + 120 * 1000).toISOString();
+    const ackDeadline = new Date(Date.now() + ackTimeoutSec * 1000).toISOString();
     const dropLat = toSafeNumber(parent.deliveryAddress?.lat, 27.4287);
     const dropLng = toSafeNumber(parent.deliveryAddress?.lng, 85.0331);
-    const pickupLat = toSafeNumber(parent.pickupStops?.[0]?.lat, dropLat);
-    const pickupLng = toSafeNumber(parent.pickupStops?.[0]?.lng, dropLng);
-    const distanceKm = Math.max(0.5, Number(calculateDistanceKm(pickupLat, pickupLng, dropLat, dropLng).toFixed(2)));
+    const distanceKm = Math.max(0.5, Number(calculateDistanceKm(anchorLat, anchorLng, dropLat, dropLng).toFixed(2)));
     const riderType = chosen.riderType || 'PART_TIME';
     const hourNow = new Date().getHours();
     const isNightShift = hourNow >= 21;
-    const baseRs = 15;
-    const distanceRs = distanceKm <= 1 ? 0 : Math.min(16, Math.round((distanceKm - 1) * 4));
+    const baseRs = toSafeNumber(rCfg.payoutBaseRs, 15);
+    const perKm = toSafeNumber(rCfg.payoutPerKmAfter1KmRs, 4);
+    const maxDistBonus = toSafeNumber(rCfg.payoutMaxDistanceBonusRs, 16);
+    const distanceRs = distanceKm <= 1 ? 0 : Math.min(maxDistBonus, Math.round((distanceKm - 1) * perKm));
     const supplyBonus = freeRiders.length <= 1 ? 6 : freeRiders.length <= 3 ? 3 : 0;
     const rawPay = baseRs + distanceRs + supplyBonus + 4;
-    const minFloor = isNightShift ? 30 : 20;
-    const maxCap = isNightShift ? 60 : riderType === 'FULL_TIME' ? 35 : 50;
+    const minFloor = isNightShift
+      ? toSafeNumber(rCfg.payoutNightMinRs, 30)
+      : riderType === 'FULL_TIME'
+        ? toSafeNumber(rCfg.payoutFullTimeMinRs, 20)
+        : toSafeNumber(rCfg.payoutPartTimeMinRs, 20);
+    const maxCap = isNightShift
+      ? toSafeNumber(rCfg.payoutNightMaxRs, 60)
+      : riderType === 'FULL_TIME'
+        ? toSafeNumber(rCfg.payoutFullTimeMaxRs, 35)
+        : toSafeNumber(rCfg.payoutPartTimeMaxRs, 50);
     const estimatedEarning = Math.max(minFloor, Math.min(maxCap, rawPay));
+    const codAmount = String(parent.paymentMethod || 'cod').toLowerCase() === 'cod'
+      ? toSafeNumber(parent.bill?.grandTotal ?? parent.total, 0)
+      : 0;
+    const itemsCount = Array.isArray(parent.items)
+      ? parent.items.reduce((sum: number, it: any) => sum + toSafePositiveInt(it.qty, 1), 0)
+      : 0;
 
     tx.set(assignmentRef, {
       id: assignmentRef.id,
@@ -368,17 +398,29 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
       riderPhone: chosen.phone,
       riderType,
       zone: chosen.zone || 'Hetauda Central',
-      shopNames: Array.isArray(parent.pickupStops) ? parent.pickupStops.map((p: any) => p.shopName) : [],
-      pickupStops: parent.pickupStops || [],
+      shopNames: activeSubs.map((s) => s.shopName),
+      pickupStops: activeSubs.map((s) => ({
+        shopId: s.shopId,
+        shopName: s.shopName,
+        shopPhone: s.shopPhone || '',
+        shopAddress: s.shopAddress || 'Hetauda',
+        lat: toSafeNumber(s.shopLat, 27.4287),
+        lng: toSafeNumber(s.shopLng, 85.0331),
+        subOrderId: s.id,
+        subOrderNumber: s.subOrderNumber,
+        status: s.status,
+      })),
       customerName: parent.customerName || 'Customer',
       customerPhone: parent.customerPhone || '',
       customerAddress: parent.deliveryAddress?.fullAddress || 'Hetauda',
       dropoffLat: dropLat,
       dropoffLng: dropLng,
       distanceKm,
+      itemsCount,
+      deliveryInstructions: parent.specialInstructions || '',
       riderEstimatedEarning: estimatedEarning,
-      paymentMethod: parent.paymentMethod || 'cod',
-      codAmountToCollect: String(parent.paymentMethod || '').toLowerCase() === 'cod' ? toSafeNumber(parent.total, 0) : 0,
+      paymentMethod: String(parent.paymentMethod || 'cod').toLowerCase() === 'online' ? 'online' : 'cod',
+      codAmountToCollect: codAmount,
       status: 'PENDING_ACK',
       attemptNumber: 1,
       assignedAt: now,
@@ -400,12 +442,14 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
       status: 'rider_assigned',
       stage: 'RIDER_ASSIGNED',
       title: 'Delivery Rider Assigned',
-      description: `${chosen.name} (${chosen.phone}) assigned automatically for pickup.`,
+      description: `${chosen.name} (${chosen.phone}) assigned for pickup.`,
       actor: 'System',
       at: now,
     });
 
     tx.update(parentRef, {
+      status: 'rider_assigned',
+      fulfillmentStage: 'RIDER_ASSIGNED',
       riderId: chosen.id,
       riderName: chosen.name,
       riderPhone: chosen.phone,
@@ -421,16 +465,13 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
       updatedAt: now,
     });
 
-    for (const sSnap of subSnaps) {
-      if (!sSnap.exists()) continue;
-      const sData = sSnap.data() as SubOrder;
+    for (const sData of activeSubs) {
       if (
         sData.status === 'ACCEPTED' ||
         sData.status === 'PREPARING' ||
-        sData.status === 'PACKED' ||
-        sData.status === 'PENDING_ACCEPTANCE'
+        sData.status === 'PACKED'
       ) {
-        tx.update(sSnap.ref, {
+        tx.update(doc(db, 'subOrders', sData.id), {
           riderId: chosen.id,
           riderName: chosen.name,
           riderPhone: chosen.phone,

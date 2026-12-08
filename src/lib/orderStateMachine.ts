@@ -48,10 +48,10 @@ export function deriveParentOrderState(subOrders: SubOrder[]): {
     return { status: 'delivered', fulfillmentStage: 'DELIVERED' };
   }
   if (active.some((s) => s.status === 'PICKED_UP' || s.status === 'DELIVERED')) {
-    return { status: 'on_the_way', fulfillmentStage: 'ON_THE_WAY' };
+    return { status: 'out_for_delivery', fulfillmentStage: 'ON_THE_WAY' };
   }
   if (active.some((s) => s.status === 'ASSIGNED_TO_RIDER')) {
-    return { status: 'handover', fulfillmentStage: 'RIDER_ASSIGNED' };
+    return { status: 'rider_assigned', fulfillmentStage: 'RIDER_ASSIGNED' };
   }
   if (active.every((s) => s.status === 'PACKED')) {
     return { status: 'ready_to_deliver', fulfillmentStage: 'PACKED' };
@@ -63,7 +63,7 @@ export function deriveParentOrderState(subOrders: SubOrder[]): {
     return { status: 'shop_accepted', fulfillmentStage: 'SHOP_ACCEPTED' };
   }
 
-  return { status: 'pending', fulfillmentStage: 'WAITING_FOR_SHOP_ACCEPTANCE' };
+  return { status: 'pending_shop_acceptance', fulfillmentStage: 'WAITING_FOR_SHOP_ACCEPTANCE' };
 }
 
 export function getNepalMinutesNow(now = new Date()): number {
