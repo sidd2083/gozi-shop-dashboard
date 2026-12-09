@@ -16,6 +16,7 @@ import {
   acceptSubOrderTx,
   rejectSubOrderTx,
   updateSubOrderPrepStatusTx,
+  verifyShopPickupOtpTx,
 } from '../services/shopService';
 import { SubOrder, SubOrderStatus } from '../types';
 
@@ -67,7 +68,22 @@ export const ShopOrdersView: React.FC<ShopOrdersViewProps> = ({
   const [rejectModalOrder, setRejectModalOrder] = useState<SubOrder | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [processingId, setProcessingId] = useState<string | null>(null);
+  const [otpInputs, setOtpInputs] = useState<Record<string, string>>({});
   const [actionMsg, setActionMsg] = useState<string | null>(null);
+
+  const handleVerifyPickupOtp = async (order: SubOrder) => {
+    const code = otpInputs[order.id] || '';
+    setProcessingId(order.id);
+    setActionMsg(null);
+    try {
+      await verifyShopPickupOtpTx({ subOrderId: order.id, enteredOtp: code });
+      setActionMsg(`Pickup OTP verified & handover confirmed for ${order.subOrderNumber}.`);
+    } catch (err: any) {
+      setActionMsg(err?.message || 'Pickup OTP verification failed.');
+    } finally {
+      setProcessingId(null);
+    }
+  };
 
   const tabCounts = useMemo(() => {
     const counts: Record<OrderTabKey, number> = {
@@ -342,6 +358,27 @@ export const ShopOrdersView: React.FC<ShopOrdersViewProps> = ({
                       <CheckSquare size={15} />
                       Mark as Packed
                     </button>
+                  )}
+                  {(order.status === 'PACKED' || order.status === 'ASSIGNED_TO_RIDER') && (
+                    <div className="w-full flex items-center gap-2 mt-2">
+                      <input
+                        type="text"
+                        maxLength={6}
+                        placeholder="Rider Pickup OTP"
+                        value={otpInputs[order.id] || ''}
+                        onChange={(e) =>
+                          setOtpInputs((prev) => ({ ...prev, [order.id]: e.target.value }))
+                        }
+                        className="flex-1 px-3 py-2 text-xs font-bold border border-gray-300 rounded-xl"
+                      />
+                      <button
+                        disabled={isBusy}
+                        onClick={() => handleVerifyPickupOtp(order)}
+                        className="py-2 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black disabled:opacity-60"
+                      >
+                        Verify Handover
+                      </button>
+                    </div>
                   )}
                 </div>
               </div>

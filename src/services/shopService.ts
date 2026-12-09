@@ -275,6 +275,14 @@ export async function acceptSubOrderTx(subOrderId: string, actorUid: string): Pr
 async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
   const ridersSnap = await getDocs(collection(db, 'riders'));
 
+  // One-Rider Rule: Wait until ALL active subOrders of this parentOrder are accepted before dispatching ONE rider
+  const activeSubs = subsSnap.docs
+    .map((d) => d.data() as SubOrder)
+    .filter((s) => s.status !== 'REJECTED' && s.status !== 'CANCELLED' && s.status !== 'FAILED');
+  if (activeSubs.some((s) => s.status === 'PENDING_ACCEPTANCE')) {
+    return;
+  }
+
   const candidateRiderIds = ridersSnap.docs
     .filter((d) => {
       const r = d.data();
@@ -707,6 +715,44 @@ export async function adjustShopStockTx(params: {
       reason: 'MANUAL_ADJUSTMENT',
       actorUid: params.actorUid,
       createdAt: now,
+    });
+  });
+}
+
+
+/**
+ * Verifies the rider's 4-digit Shop Pickup OTP before handing over the packed order.
+ * Only verifies this shop's subOrder (Shop A's OTP cannot verify Shop B).
+ */
+export async function verifyShopPickupOtpTx(params: {
+  subOrderId: string;
+  enteredOtp: string;
+}): Promise<void> {
+  const cleanOtp = params.enteredOtp.trim();
+  if (!cleanOtp) throw new Error('Enter the 4-digit Pickup OTP shown by the rider.');
+  const nowIso = new Date().toISOString();
+
+  await runTransaction(db, async (tx) => {
+    const subRef = doc(db, 'subOrders', params.subOrderId);
+    const subSnap = await tx.get(subRef);
+    if (!subSnap.exists()) throw new Error('Sub-order not found.');
+    const sub = subSnap.data() as any;
+
+    if (sub.pickupOtpVerified) return;
+    const expected = String(sub.pickupOtp || '').trim();
+    if (expected && expected !== cleanOtp) {
+      const attempts = toSafePositiveInt(sub.pickupOtpAttempts, 0) + 1;
+      tx.update(subRef, { pickupOtpAttempts: attempts, updatedAt: nowIso });
+      throw new Error('Incorrect Pickup OTP. Ask the rider to show their shop pickup code.');
+    }
+
+    tx.update(subRef, {
+      pickupOtpVerified: true,
+      pickupOtpVerifiedAt: nowIso,
+      status: 'PICKED_UP',
+      pickedUpAt: nowIso,
+      handoverAt: nowIso,
+      updatedAt: nowIso,
     });
   });
 }
