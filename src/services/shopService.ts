@@ -273,13 +273,16 @@ export async function acceptSubOrderTx(subOrderId: string, actorUid: string): Pr
  * If no rider is free, marks parent status as `queued_for_rider`.
  */
 async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
-  const ridersSnap = await getDocs(collection(db, 'riders'));
+  const [ridersSnap, subsSnap] = await Promise.all([
+    getDocs(collection(db, 'riders')),
+    getDocs(query(collection(db, 'subOrders'), where('parentOrderId', '==', parentOrderId))),
+  ]);
 
   // One-Rider Rule: Wait until ALL active subOrders of this parentOrder are accepted before dispatching ONE rider
   const activeSubs = subsSnap.docs
     .map((d) => d.data() as SubOrder)
     .filter((s) => s.status !== 'REJECTED' && s.status !== 'CANCELLED' && s.status !== 'FAILED');
-  if (activeSubs.some((s) => s.status === 'PENDING_ACCEPTANCE')) {
+  if (activeSubs.some((s) => s.status === 'PENDING_ACCEPTANCE' || String(s.status) === 'AWAITING_ADMIN_CONTACT')) {
     return;
   }
 
