@@ -297,12 +297,15 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
 
   await runTransaction(db, async (tx) => {
     const parentRef = doc(db, 'orders', parentOrderId);
-    const [parentSnap, riderConfigSnap] = await Promise.all([
+    const otpRef = doc(db, 'orderOtps', parentOrderId);
+    const [parentSnap, riderConfigSnap, otpSnap] = await Promise.all([
       tx.get(parentRef),
       tx.get(doc(db, 'settings', 'riderConfig')),
+      tx.get(otpRef),
     ]);
     if (!parentSnap.exists()) return;
     const parent = parentSnap.data() as any;
+    const otpDoc = otpSnap.exists() ? (otpSnap.data() as any) : {};
 
     // Never assign rider before Admin approval or if already assigned
     if (parent.status === 'pending_admin_approval' || parent.riderId) return;
@@ -400,6 +403,17 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
       ? parent.items.reduce((sum: number, it: any) => sum + toSafePositiveInt(it.qty, 1), 0)
       : 0;
 
+    const sharedPickupOtp =
+      String(otpDoc.pickupOtp || parent.parentPickupOtp || (activeSubs[0] as any)?.pickupOtp || '').trim() ||
+      String(Math.floor(100000 + Math.random() * 900000));
+    const pickupOtps: Record<string, { otp: string; verified: boolean }> = {};
+    for (const sData of activeSubs) {
+      pickupOtps[sData.shopId] = {
+        otp: sharedPickupOtp,
+        verified: Boolean((sData as any).pickupOtpVerified),
+      };
+    }
+
     tx.set(assignmentRef, {
       id: assignmentRef.id,
       orderId: parentOrderId,
@@ -421,6 +435,8 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
         subOrderNumber: s.subOrderNumber,
         status: s.status,
       })),
+      parentPickupOtp: sharedPickupOtp,
+      pickupOtps,
       customerName: parent.customerName || 'Customer',
       customerPhone: parent.customerPhone || '',
       customerAddress: parent.deliveryAddress?.fullAddress || 'Hetauda',
@@ -432,7 +448,7 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
       riderEstimatedEarning: estimatedEarning,
       paymentMethod: String(parent.paymentMethod || 'cod').toLowerCase() === 'online' ? 'online' : 'cod',
       codAmountToCollect: codAmount,
-      status: 'PENDING_ACK',
+      status: 'ASSIGNED',
       attemptNumber: 1,
       assignedAt: now,
       acknowledgementDeadlineAt: ackDeadline,
@@ -441,6 +457,17 @@ async function autoAssignRiderOnAccept(parentOrderId: string): Promise<void> {
       createdAt: now,
       updatedAt: now,
     });
+
+    tx.set(
+      otpRef,
+      {
+        orderId: parentOrderId,
+        pickupOtp: sharedPickupOtp,
+        assignedRiderId: chosen.id,
+        updatedAt: now,
+      },
+      { merge: true }
+    );
 
     tx.update(doc(db, 'riders', chosen.id), {
       status: 'busy',
@@ -724,34 +751,54 @@ export async function adjustShopStockTx(params: {
 
 
 /**
- * Verifies the rider's 4-digit Shop Pickup OTP before handing over the packed order.
- * Only verifies this shop's subOrder (Shop A's OTP cannot verify Shop B).
+ * Verifies the rider's 6-digit Parent Pickup OTP independently for THIS shop's subOrder only.
+ * Checking Shop A never verifies Shop B or C.
  */
 export async function verifyShopPickupOtpTx(params: {
   subOrderId: string;
   enteredOtp: string;
 }): Promise<void> {
   const cleanOtp = params.enteredOtp.trim();
-  if (!cleanOtp) throw new Error('Enter the 4-digit Pickup OTP shown by the rider.');
+  if (!cleanOtp || cleanOtp.length < 4) {
+    throw new Error('Enter the 6-digit Pickup OTP shown by the rider.');
+  }
   const nowIso = new Date().toISOString();
 
   await runTransaction(db, async (tx) => {
     const subRef = doc(db, 'subOrders', params.subOrderId);
     const subSnap = await tx.get(subRef);
     if (!subSnap.exists()) throw new Error('Sub-order not found.');
-    const sub = subSnap.data() as any;
+    const sub = { id: subSnap.id, ...(subSnap.data() as any) };
 
     if (sub.pickupOtpVerified) return;
-    const expected = String(sub.pickupOtp || '').trim();
-    if (expected && expected !== cleanOtp) {
-      const attempts = toSafePositiveInt(sub.pickupOtpAttempts, 0) + 1;
-      tx.update(subRef, { pickupOtpAttempts: attempts, updatedAt: nowIso });
-      throw new Error('Incorrect Pickup OTP. Ask the rider to show their shop pickup code.');
+    if (['REJECTED', 'CANCELLED', 'FAILED', 'PENDING_ACCEPTANCE', 'AWAITING_ADMIN_CONTACT'].includes(sub.status)) {
+      throw new Error(`Order cannot be verified while status is ${sub.status}.`);
     }
 
+    const attempts = toSafePositiveInt(sub.pickupOtpAttempts, 0);
+    if (attempts >= 5) {
+      throw new Error('Too many failed OTP attempts. Contact Gozi Admin to verify.');
+    }
+
+    const otpSnap = await tx.get(doc(db, 'orderOtps', sub.parentOrderId));
+    const otpData = otpSnap.exists() ? (otpSnap.data() as any) : null;
+    const expected = String(otpData?.pickupOtp || sub.pickupOtp || '').trim();
+    if (!expected) {
+      throw new Error('Pickup OTP has not been issued yet. Wait until a rider is dispatched.');
+    }
+
+    if (expected !== cleanOtp) {
+      tx.update(subRef, { pickupOtpAttempts: attempts + 1, updatedAt: nowIso });
+      throw new Error('Incorrect 6-digit Pickup OTP. Ask the rider to read the code from their app.');
+    }
+
+    const verificationEventId = `PVE_${sub.id}_${Date.now()}`;
     tx.update(subRef, {
       pickupOtpVerified: true,
       pickupOtpVerifiedAt: nowIso,
+      pickupVerificationEventId: verificationEventId,
+      pickupVerifiedShopId: sub.shopId,
+      pickupVerifiedRiderId: sub.riderId || otpData?.assignedRiderId || '',
       status: 'PICKED_UP',
       pickedUpAt: nowIso,
       handoverAt: nowIso,

@@ -364,7 +364,7 @@ export const ShopOrdersView: React.FC<ShopOrdersViewProps> = ({
                       <input
                         type="text"
                         maxLength={6}
-                        placeholder="Rider Pickup OTP"
+                        placeholder="6-Digit Rider Pickup OTP"
                         value={otpInputs[order.id] || ''}
                         onChange={(e) =>
                           setOtpInputs((prev) => ({ ...prev, [order.id]: e.target.value }))
