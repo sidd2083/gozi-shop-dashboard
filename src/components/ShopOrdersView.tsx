@@ -22,19 +22,19 @@ import { SubOrder, SubOrderStatus } from '../types';
 
 type OrderTabKey =
   | 'NEW'
-  | 'TO_PACK'
-  | 'WITH_RIDER'
+  | 'READY'
+  | 'PICKED_UP'
   | 'COMPLETED'
   | 'REJECTED';
 
 const TABS: Array<{ key: OrderTabKey; label: string; statuses: SubOrderStatus[] }> = [
   { key: 'NEW', label: 'New Orders', statuses: ['PENDING_ACCEPTANCE'] },
-  { key: 'TO_PACK', label: 'To Pack', statuses: ['ACCEPTED', 'PREPARING'] },
   {
-    key: 'WITH_RIDER',
-    label: 'Packed / With Rider',
-    statuses: ['PACKED', 'ASSIGNED_TO_RIDER', 'PICKED_UP'],
+    key: 'READY',
+    label: 'Ready for Pickup',
+    statuses: ['ACCEPTED', 'PREPARING', 'PACKED', 'ASSIGNED_TO_RIDER'],
   },
+  { key: 'PICKED_UP', label: 'Pickup Verified', statuses: ['PICKED_UP'] },
   { key: 'COMPLETED', label: 'Completed', statuses: ['DELIVERED'] },
   { key: 'REJECTED', label: 'Rejected/Cancelled', statuses: ['REJECTED', 'CANCELLED', 'FAILED'] },
 ];
@@ -88,8 +88,8 @@ export const ShopOrdersView: React.FC<ShopOrdersViewProps> = ({
   const tabCounts = useMemo(() => {
     const counts: Record<OrderTabKey, number> = {
       NEW: 0,
-      TO_PACK: 0,
-      WITH_RIDER: 0,
+      READY: 0,
+      PICKED_UP: 0,
       COMPLETED: 0,
       REJECTED: 0,
     };
@@ -349,17 +349,7 @@ export const ShopOrdersView: React.FC<ShopOrdersViewProps> = ({
                     </>
                   )}
 
-                  {(order.status === 'ACCEPTED' || order.status === 'PREPARING') && (
-                    <button
-                      disabled={isBusy}
-                      onClick={() => handlePrepTransition(order, 'PACKED')}
-                      className="flex-1 py-2.5 px-4 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-black inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
-                    >
-                      <CheckSquare size={15} />
-                      Mark as Packed
-                    </button>
-                  )}
-                  {(order.status === 'PACKED' || order.status === 'ASSIGNED_TO_RIDER') && (
+                  {['ACCEPTED', 'PREPARING', 'PACKED', 'ASSIGNED_TO_RIDER'].includes(order.status) && (
                     <div className="w-full flex items-center gap-2 mt-2">
                       <input
                         type="text"
@@ -376,7 +366,7 @@ export const ShopOrdersView: React.FC<ShopOrdersViewProps> = ({
                         onClick={() => handleVerifyPickupOtp(order)}
                         className="py-2 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black disabled:opacity-60"
                       >
-                        Verify Handover
+                        Verify Pickup OTP
                       </button>
                     </div>
                   )}

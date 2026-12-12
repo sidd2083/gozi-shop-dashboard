@@ -235,9 +235,10 @@ export async function acceptSubOrderTx(subOrderId: string, actorUid: string): Pr
     }
 
     tx.update(subRef, {
-      status: 'ACCEPTED',
+      status: 'PACKED',
       stockReserved: true,
       acceptedAt: now,
+      packedAt: now,
       updatedAt: now,
     });
   });
